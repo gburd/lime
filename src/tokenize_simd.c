@@ -308,70 +308,65 @@ CharClassVector classify_simd_neon(const char *input, size_t offset) {
 CharClassVector classify_simd_rvv(const char *input, size_t offset) {
     CharClassVector result;
     const uint8_t *p = (const uint8_t *)(input + offset);
+    uint8_t alpha_buf[4] = {0};
+    uint8_t digit_buf[4] = {0};
+    uint8_t space_buf[4] = {0};
+    uint8_t high_buf[4] = {0};
 
-    /* Set the active vector length to 32 elements of u8.  RVV's vl is
-    ** the *minimum* of the requested length and the hardware's
-    ** capability; on VLEN<256 hosts the operation is split internally
-    ** but the program text and intrinsics are unchanged. */
-    size_t vl = __riscv_vsetvl_e8m1(32);
-    vuint8m1_t chunk = __riscv_vle8_v_u8m1(p, vl);
+    /* Strip-mine all 32 bytes with e8m1 so hosts with VLEN < 256
+    ** (e.g. VLEN=128 where vsetvl_e8m1(32) clamps vl to 16) process
+    ** the remaining elements instead of dropping them.  Since vl is a
+    ** power-of-two multiple of 8 (VLEN >= 64), off is byte-aligned. */
+    for (size_t off = 0; off < 32; ) {
+        size_t vl = __riscv_vsetvl_e8m1(32 - off);
+        vuint8m1_t chunk = __riscv_vle8_v_u8m1(p + off, vl);
 
-    /* Alphabetic: uppercase || lowercase || underscore.  RVV has
-    ** widening compares; we use mask outputs (vbool8_t) and the
-    ** vmor_mm primitive to fold three predicates together. */
-    vbool8_t ge_A = __riscv_vmsgeu_vx_u8m1_b8(chunk, 'A', vl);
-    vbool8_t le_Z = __riscv_vmsleu_vx_u8m1_b8(chunk, 'Z', vl);
-    vbool8_t is_upper = __riscv_vmand_mm_b8(ge_A, le_Z, vl);
+        /* Alphabetic: uppercase || lowercase || underscore. */
+        vbool8_t ge_A = __riscv_vmsgeu_vx_u8m1_b8(chunk, 'A', vl);
+        vbool8_t le_Z = __riscv_vmsleu_vx_u8m1_b8(chunk, 'Z', vl);
+        vbool8_t is_upper = __riscv_vmand_mm_b8(ge_A, le_Z, vl);
 
-    vbool8_t ge_a = __riscv_vmsgeu_vx_u8m1_b8(chunk, 'a', vl);
-    vbool8_t le_z = __riscv_vmsleu_vx_u8m1_b8(chunk, 'z', vl);
-    vbool8_t is_lower = __riscv_vmand_mm_b8(ge_a, le_z, vl);
+        vbool8_t ge_a = __riscv_vmsgeu_vx_u8m1_b8(chunk, 'a', vl);
+        vbool8_t le_z = __riscv_vmsleu_vx_u8m1_b8(chunk, 'z', vl);
+        vbool8_t is_lower = __riscv_vmand_mm_b8(ge_a, le_z, vl);
 
-    vbool8_t is_underscore = __riscv_vmseq_vx_u8m1_b8(chunk, '_', vl);
+        vbool8_t is_underscore = __riscv_vmseq_vx_u8m1_b8(chunk, '_', vl);
 
-    vbool8_t is_alpha = __riscv_vmor_mm_b8(
-        is_upper, __riscv_vmor_mm_b8(is_lower, is_underscore, vl), vl);
+        vbool8_t is_alpha = __riscv_vmor_mm_b8(
+            is_upper, __riscv_vmor_mm_b8(is_lower, is_underscore, vl), vl);
 
-    /* Digit: '0' .. '9' */
-    vbool8_t ge_0 = __riscv_vmsgeu_vx_u8m1_b8(chunk, '0', vl);
-    vbool8_t le_9 = __riscv_vmsleu_vx_u8m1_b8(chunk, '9', vl);
-    vbool8_t is_digit = __riscv_vmand_mm_b8(ge_0, le_9, vl);
+        /* Digit: '0' .. '9' */
+        vbool8_t ge_0 = __riscv_vmsgeu_vx_u8m1_b8(chunk, '0', vl);
+        vbool8_t le_9 = __riscv_vmsleu_vx_u8m1_b8(chunk, '9', vl);
+        vbool8_t is_digit = __riscv_vmand_mm_b8(ge_0, le_9, vl);
 
-    /* Whitespace */
-    vbool8_t eq_sp = __riscv_vmseq_vx_u8m1_b8(chunk, ' ',  vl);
-    vbool8_t eq_tb = __riscv_vmseq_vx_u8m1_b8(chunk, '\t', vl);
-    vbool8_t eq_nl = __riscv_vmseq_vx_u8m1_b8(chunk, '\n', vl);
-    vbool8_t eq_cr = __riscv_vmseq_vx_u8m1_b8(chunk, '\r', vl);
-    vbool8_t is_space = __riscv_vmor_mm_b8(
-        eq_sp, __riscv_vmor_mm_b8(eq_tb,
-              __riscv_vmor_mm_b8(eq_nl, eq_cr, vl), vl), vl);
+        /* Whitespace */
+        vbool8_t eq_sp = __riscv_vmseq_vx_u8m1_b8(chunk, ' ',  vl);
+        vbool8_t eq_tb = __riscv_vmseq_vx_u8m1_b8(chunk, '\t', vl);
+        vbool8_t eq_nl = __riscv_vmseq_vx_u8m1_b8(chunk, '\n', vl);
+        vbool8_t eq_cr = __riscv_vmseq_vx_u8m1_b8(chunk, '\r', vl);
+        vbool8_t is_space = __riscv_vmor_mm_b8(
+            eq_sp, __riscv_vmor_mm_b8(eq_tb,
+                  __riscv_vmor_mm_b8(eq_nl, eq_cr, vl), vl), vl);
 
-    /* High byte: byte >= 0x80.  RVV unsigned compare. */
-    vbool8_t is_high = __riscv_vmsgeu_vx_u8m1_b8(chunk, 0x80, vl);
+        /* High byte: byte >= 0x80.  RVV unsigned compare. */
+        vbool8_t is_high = __riscv_vmsgeu_vx_u8m1_b8(chunk, 0x80, vl);
 
-    /* Pack each vbool8_t (one bit per element) into a 32-bit mask.
-    ** RVV stores predicate registers as packed bits already, so
-    ** we re-interpret as bytes via vfirst-style helpers.  For a
-    ** straightforward extraction we move the mask bytes through
-    ** memory (the compiler is expected to elide the round-trip
-    ** when both the producer and consumer live in the same
-    ** function -- LLVM's RVV pipeline does this with -O2). */
-    uint8_t buf[4] = {0};
-    __riscv_vsm_v_b8((uint8_t *)buf, is_alpha, vl);
-    result.is_alpha_mask = (uint32_t)buf[0] | ((uint32_t)buf[1] << 8) |
-                           ((uint32_t)buf[2] << 16) | ((uint32_t)buf[3] << 24);
+        __riscv_vsm_v_b8(alpha_buf + (off >> 3), is_alpha, vl);
+        __riscv_vsm_v_b8(digit_buf + (off >> 3), is_digit, vl);
+        __riscv_vsm_v_b8(space_buf + (off >> 3), is_space, vl);
+        __riscv_vsm_v_b8(high_buf  + (off >> 3), is_high,  vl);
+        off += vl;
+    }
 
-    __riscv_vsm_v_b8((uint8_t *)buf, is_digit, vl);
-    result.is_digit_mask = (uint32_t)buf[0] | ((uint32_t)buf[1] << 8) |
-                           ((uint32_t)buf[2] << 16) | ((uint32_t)buf[3] << 24);
-
-    __riscv_vsm_v_b8((uint8_t *)buf, is_space, vl);
-    result.is_space_mask = (uint32_t)buf[0] | ((uint32_t)buf[1] << 8) |
-                           ((uint32_t)buf[2] << 16) | ((uint32_t)buf[3] << 24);
-
-    __riscv_vsm_v_b8((uint8_t *)buf, is_high, vl);
-    result.is_high_byte_mask = (uint32_t)buf[0] | ((uint32_t)buf[1] << 8) |
-                               ((uint32_t)buf[2] << 16) | ((uint32_t)buf[3] << 24);
+    result.is_alpha_mask = (uint32_t)alpha_buf[0] | ((uint32_t)alpha_buf[1] << 8) |
+                           ((uint32_t)alpha_buf[2] << 16) | ((uint32_t)alpha_buf[3] << 24);
+    result.is_digit_mask = (uint32_t)digit_buf[0] | ((uint32_t)digit_buf[1] << 8) |
+                           ((uint32_t)digit_buf[2] << 16) | ((uint32_t)digit_buf[3] << 24);
+    result.is_space_mask = (uint32_t)space_buf[0] | ((uint32_t)space_buf[1] << 8) |
+                           ((uint32_t)space_buf[2] << 16) | ((uint32_t)space_buf[3] << 24);
+    result.is_high_byte_mask = (uint32_t)high_buf[0] | ((uint32_t)high_buf[1] << 8) |
+                               ((uint32_t)high_buf[2] << 16) | ((uint32_t)high_buf[3] << 24);
 
     return result;
 }
